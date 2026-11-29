@@ -35,9 +35,6 @@ jobs:
       openhands_version: ${{ steps.openhands.outputs.version }}
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
       - name: Log in to Docker Hub
         uses: docker/login-action@v3
         with:
@@ -65,6 +62,7 @@ jobs:
         id: changed
         shell: bash
         run: |
+          set -euo pipefail
           docker pull "${BASE_IMAGE}"
           new_digest="$(docker inspect --format '{{index .RepoDigests 0}}' "${BASE_IMAGE}")"
 
@@ -93,6 +91,7 @@ jobs:
         if: steps.changed.outputs.changed == 'true'
         shell: bash
         run: |
+          set -euo pipefail
           raw="$(docker run --rm --entrypoint opencode "${BASE_IMAGE}" --version 2>/dev/null || true)"
           version="$(echo "${raw}" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9.+-]*' | head -n1)"
           if [ -z "${version}" ]; then
@@ -183,9 +182,9 @@ jobs:
           set -euo pipefail
           docker buildx imagetools create \
             -t "${IMAGE}:latest" \
-            -t "${IMAGE}:${GITHUB_RUN_NUMBER}" \
-            "${IMAGE}:build-${GITHUB_RUN_NUMBER}-amd64" \
-            "${IMAGE}:build-${GITHUB_RUN_NUMBER}-arm64"
+            -t "${IMAGE}:${{ github.run_number }}" \
+            "${IMAGE}:build-${{ github.run_number }}-amd64" \
+            "${IMAGE}:build-${{ github.run_number }}-arm64"
           docker buildx imagetools inspect "${IMAGE}:latest"
 
       - name: Prepare Docker Hub readme
