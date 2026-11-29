@@ -20,12 +20,19 @@ env:
   BASE_IMAGE: ghcr.io/anomalyco/opencode
   IMAGE: brokenjade/opencode_plus
 
+# Each architecture is built on a native runner, and the publish job merges the
+# two per-arch images into one multi-arch manifest. Do not collapse this back
+# into a single job using `platforms: linux/amd64,linux/arm64` plus QEMU: under
+# emulation the arm64 `npm install` dies with
+# "Illegal instruction (core dumped)" (SIGILL, exit code 132).
 jobs:
-  build:
+  plan:
     runs-on: ubuntu-latest
-    permissions:
-      # Needed to create the immutable GitHub Release and its build tag.
-      contents: write
+    outputs:
+      changed: ${{ steps.changed.outputs.changed }}
+      new_digest: ${{ steps.changed.outputs.new_digest }}
+      opencode_version: ${{ steps.version.outputs.version }}
+      openhands_version: ${{ steps.openhands.outputs.version }}
 
     steps:
       - name: Checkout
@@ -36,12 +43,6 @@ jobs:
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -100,32 +101,97 @@ jobs:
           fi
           echo "version=${version}" >> "$GITHUB_OUTPUT"
 
-      - name: Build and push
-        if: steps.changed.outputs.changed == 'true'
+      - name: Skip when unchanged
+        if: steps.changed.outputs.changed == 'false'
+        run: echo "OpenCode and OpenHands versions are unchanged; skipping rebuild."
+
+  build:
+    name: Build ${{ matrix.arch }}
+    needs: plan
+    if: needs.plan.outputs.changed == 'true'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            platform: linux/arm64
+            # Native arm64 runner. Free and unlimited on public repositories,
+            # and it is what keeps `npm install` from crashing under emulation.
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build and push ${{ matrix.arch }}
         uses: docker/build-push-action@v6
         with:
           context: .
           push: true
-          platforms: linux/amd64,linux/arm64
+          platforms: ${{ matrix.platform }}
           build-args: |
-            OPENHANDS_AGENT_CANVAS_VERSION=${{ steps.openhands.outputs.version }}
+            OPENHANDS_AGENT_CANVAS_VERSION=${{ needs.plan.outputs.openhands_version }}
+          # Per-architecture tag; the publish job merges these into :latest.
           tags: |
-            ${{ env.IMAGE }}:latest
-            ${{ env.IMAGE }}:${{ github.run_number }}
+            ${{ env.IMAGE }}:build-${{ github.run_number }}-${{ matrix.arch }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.base.digest=${{ steps.changed.outputs.new_digest }}
-            org.opencontainers.image.version=${{ steps.version.outputs.version }}
-            org.opencontainers.image.openhands.version=${{ steps.openhands.outputs.version }}
-          cache-from: type=registry,ref=${{ env.IMAGE }}:buildcache
-          cache-to: type=registry,ref=${{ env.IMAGE }}:buildcache,mode=max
+            org.opencontainers.image.base.digest=${{ needs.plan.outputs.new_digest }}
+            org.opencontainers.image.version=${{ needs.plan.outputs.opencode_version }}
+            org.opencontainers.image.openhands.version=${{ needs.plan.outputs.openhands_version }}
+          cache-from: type=registry,ref=${{ env.IMAGE }}:buildcache-${{ matrix.arch }}
+          cache-to: type=registry,ref=${{ env.IMAGE }}:buildcache-${{ matrix.arch }},mode=max
+
+  publish:
+    name: Publish multi-arch image
+    needs: [plan, build]
+    if: needs.plan.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      # Needed to create the immutable GitHub Release and its build tag.
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Merge per-arch images into latest and build tags
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create \
+            -t "${IMAGE}:latest" \
+            -t "${IMAGE}:${GITHUB_RUN_NUMBER}" \
+            "${IMAGE}:build-${GITHUB_RUN_NUMBER}-amd64" \
+            "${IMAGE}:build-${GITHUB_RUN_NUMBER}-arm64"
+          docker buildx imagetools inspect "${IMAGE}:latest"
 
       - name: Prepare Docker Hub readme
-        if: steps.changed.outputs.changed == 'true'
         env:
-          OPENCODE_VERSION: ${{ steps.version.outputs.version }}
-          OPENHANDS_VERSION: ${{ steps.openhands.outputs.version }}
+          OPENCODE_VERSION: ${{ needs.plan.outputs.opencode_version }}
+          OPENHANDS_VERSION: ${{ needs.plan.outputs.openhands_version }}
         shell: bash
         run: |
           build_date="$(date -u +%Y-%m-%d)"
@@ -144,17 +210,15 @@ jobs:
           fi
 
       - name: Update Docker Hub description and readme
-        if: steps.changed.outputs.changed == 'true'
         uses: peter-evans/dockerhub-description@v5
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
           repository: ${{ env.IMAGE }}
           readme-filepath: ./README.dockerhub.md
-          short-description: OpenCode Plus (OpenCode v${{ steps.version.outputs.version }} + OpenHands Agent Canvas v${{ steps.openhands.outputs.version }}) with zsh, git, curl, uv, and Python 3.14 preinstalled
+          short-description: OpenCode Plus (OpenCode v${{ needs.plan.outputs.opencode_version }} + OpenHands Agent Canvas v${{ needs.plan.outputs.openhands_version }}) with zsh, git, curl, uv, and Python 3.14 preinstalled
 
       - name: Create GitHub image-build record
-        if: steps.changed.outputs.changed == 'true'
         uses: softprops/action-gh-release@v3
         with:
           tag_name: image-build-${{ github.run_number }}
@@ -167,13 +231,9 @@ jobs:
 
             | Component | Version |
             | --- | --- |
-            | OpenCode | `${{ steps.version.outputs.version }}` |
-            | OpenHands Agent Canvas | `${{ steps.openhands.outputs.version }}` |
+            | OpenCode | `${{ needs.plan.outputs.opencode_version }}` |
+            | OpenHands Agent Canvas | `${{ needs.plan.outputs.openhands_version }}` |
 
             - Docker image: `${{ env.IMAGE }}:${{ github.run_number }}`
             - [Open this image tag on Docker Hub](https://hub.docker.com/r/${{ env.IMAGE }}/tags?name=${{ github.run_number }})
             - Source revision: `${{ github.sha }}`
-
-      - name: Skip when unchanged
-        if: steps.changed.outputs.changed == 'false'
-        run: echo "OpenCode and OpenHands versions are unchanged; skipping rebuild."
