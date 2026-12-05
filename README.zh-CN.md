@@ -129,13 +129,14 @@ Sandbox 对隔离的临时任务很方便，但在需要可重复使用、可定
 
 1. **触发方式**：每周日 02:00 UTC 自动运行，也可以在 GitHub 页面中通过 **Run workflow** 手动运行。
 2. **登录 Docker Hub**：使用仓库 Secrets 中的 `DOCKERHUB_USERNAME` 和 `DOCKERHUB_TOKEN`。
-3. **检查基础镜像是否更新**：比较 `ghcr.io/anomalyco/opencode` 的镜像摘要（digest），与已发布的 `brokenjade/opencode_plus:latest` 镜像中记录的基础镜像摘要。
-4. **仅在基础镜像变更时构建并推送**：
-   - 平台：`linux/amd64` 和 `linux/arm64`，通过 QEMU 和 Buildx 构建
+3. **确定 OpenCode 版本**：选取 [`anomalyco/opencode`](https://github.com/anomalyco/opencode/releases) 中最新的稳定版本，且该版本在 `ghcr.io` 上已有镜像。这里刻意不使用 `latest` 标签——上游在升级到 v2 后就不再更新 `latest`，它仍指向最后一个 v1 构建。
+4. **检查是否需要重建**：将解析出的 OpenCode 版本与基础镜像摘要，以及最新的 `@openhands/agent-canvas` 版本，与已发布的 `brokenjade/opencode_plus:latest` 镜像中记录的标签进行比对。
+5. **仅在发生变化时构建并推送**：
+   - 平台：`linux/amd64` 和 `linux/arm64`，各自在原生 runner 上构建
    - 标签：`:latest` 和 `:<run-number>`
-   - 标签元数据：源代码仓库、提交 SHA 和基础镜像摘要
+   - 标签元数据：源代码仓库、提交 SHA、基础镜像摘要、OpenCode 版本与 OpenHands 版本
    - 使用 `buildcache` Registry 缓存标签，加快后续增量构建
-5. **基础镜像未变化时跳过构建**，并输出日志信息。
+6. **没有变化时跳过构建**，并输出日志信息。
 
 ## 配置
 
@@ -150,4 +151,12 @@ Sandbox 对隔离的临时任务很方便，但在需要可重复使用、可定
 
 ```bash
 docker build -t brokenjade/opencode_plus:local .
+```
+
+构建时可以通过参数覆盖内置的两个组件版本：
+
+```bash
+docker build -t brokenjade/opencode_plus:local \
+  --build-arg OPENCODE_VERSION=2.4.5 \
+  --build-arg OPENHANDS_AGENT_CANVAS_VERSION=1.48.0 .
 ```

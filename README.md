@@ -130,13 +130,14 @@ The [workflow](.github/workflows/rebuild-opencode-plus.yml) is a GitHub Actions 
 
 1. **Triggers** on a weekly schedule—Sunday at 02:00 UTC—and manually through **Run workflow** in the GitHub UI.
 2. **Logs in to Docker Hub** using the `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` repository secrets.
-3. **Checks whether the base image has changed** by comparing the digest of `ghcr.io/anomalyco/opencode` with the recorded base-image digest label on the previously published `brokenjade/opencode_plus:latest` image.
-4. **Builds and pushes** only when the base image has changed:
-   - Platforms: `linux/amd64` and `linux/arm64`, using QEMU and Buildx
+3. **Resolves the OpenCode version** by picking the newest stable release of [`anomalyco/opencode`](https://github.com/anomalyco/opencode/releases) that has a published image on `ghcr.io`. The `latest` tag is deliberately not used: upstream stopped moving it when OpenCode went to v2, so it still points at the last v1 build.
+4. **Checks whether a rebuild is needed** by comparing the resolved OpenCode version and base-image digest, plus the latest `@openhands/agent-canvas` version, against the labels recorded on the previously published `brokenjade/opencode_plus:latest` image.
+5. **Builds and pushes** only when something has changed:
+   - Platforms: `linux/amd64` and `linux/arm64`, each built on a native runner
    - Tags: `:latest` and `:<run-number>`
-   - Labels: source repository, commit SHA, and base-image digest
+   - Labels: source repository, commit SHA, base-image digest, OpenCode version, and OpenHands version
    - Registry cache: the `buildcache` tag, used for faster incremental rebuilds
-5. **Skips** the rebuild and writes a log message when the base image is unchanged.
+6. **Skips** the rebuild and writes a log message when nothing has changed.
 
 ## Setup
 
@@ -151,4 +152,12 @@ To build and publish your own customized image with this workflow, add the follo
 
 ```bash
 docker build -t brokenjade/opencode_plus:local .
+```
+
+Both bundled components can be overridden at build time:
+
+```bash
+docker build -t brokenjade/opencode_plus:local \
+  --build-arg OPENCODE_VERSION=2.4.5 \
+  --build-arg OPENHANDS_AGENT_CANVAS_VERSION=1.48.0 .
 ```

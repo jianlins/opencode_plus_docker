@@ -58,51 +58,108 @@ jobs:
           fi
           echo "version=${version}" >> "$GITHUB_OUTPUT"
 
+      # Upstream stopped moving the `latest` tag on ghcr.io (and the `latest`
+      # dist-tag on npm) when OpenCode went to v2, so `:latest` is frozen at the
+      # last v1 build. Resolve the newest stable release that actually has a
+      # multi-arch image on ghcr.io instead of relying on that tag.
+      - name: Resolve latest OpenCode release
+        id: opencode
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # `|| true` keeps an empty match from tripping `set -eo pipefail`; the
+          # explicit check below reports it instead.
+          candidates="$(gh api 'repos/anomalyco/opencode/releases?per_page=30' \
+            --jq '.[] | select(.prerelease == false and .draft == false) | .tag_name' \
+            | grep -oE '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+            | awk 'NR<=10' || true)"
+          if [ -z "${candidates}" ]; then
+            echo "No stable OpenCode release tags found in anomalyco/opencode" >&2
+            exit 1
+          fi
+
+          registry_token="$(curl -fsSL 'https://ghcr.io/token?scope=repository:anomalyco/opencode:pull' | jq -r '.token')"
+          version=""
+          for tag in ${candidates}; do
+            candidate="${tag#v}"
+            status="$(curl -s -o /dev/null -w '%{http_code}' \
+              -H "Authorization: Bearer ${registry_token}" \
+              -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json' \
+              "https://ghcr.io/v2/anomalyco/opencode/manifests/${candidate}")"
+            if [ "${status}" = "200" ]; then
+              version="${candidate}"
+              break
+            fi
+            echo "::notice::Skipping ${tag}: ghcr.io/anomalyco/opencode:${candidate} returned HTTP ${status}"
+          done
+
+          if [ -z "${version}" ]; then
+            echo "None of these OpenCode releases have a ghcr image: ${candidates}" >&2
+            exit 1
+          fi
+          echo "Resolved OpenCode base image: ${BASE_IMAGE}:${version}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
       - name: Decide whether to rebuild
         id: changed
         shell: bash
         run: |
           set -euo pipefail
-          docker pull "${BASE_IMAGE}"
-          new_digest="$(docker inspect --format '{{index .RepoDigests 0}}' "${BASE_IMAGE}")"
+          base_ref="${BASE_IMAGE}:${{ steps.opencode.outputs.version }}"
+          docker pull "${base_ref}"
+          new_digest="$(docker inspect --format '{{index .RepoDigests 0}}' "${base_ref}")"
+
+          # `docker inspect` prints "<no value>" for a label that is missing.
+          read_label() {
+            value="$(docker inspect --format "{{index .Config.Labels \"$1\"}}" "${IMAGE}:latest")"
+            if [ "${value}" = "<no value>" ]; then value=""; fi
+            echo "${value}"
+          }
 
           old_digest=""
           old_openhands_version=""
+          old_opencode_version=""
           if docker pull "${IMAGE}:latest" 2>/dev/null; then
-            old_digest="$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.base.digest"}}' "${IMAGE}:latest")"
-            old_openhands_version="$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.openhands.version"}}' "${IMAGE}:latest")"
+            old_digest="$(read_label org.opencontainers.image.base.digest)"
+            old_openhands_version="$(read_label org.opencontainers.image.openhands.version)"
+            old_opencode_version="$(read_label org.opencontainers.image.version)"
           fi
 
           echo "new_digest=${new_digest}" >> "$GITHUB_OUTPUT"
           echo "old_digest=${old_digest}" >> "$GITHUB_OUTPUT"
+          echo "old_opencode_version=${old_opencode_version}" >> "$GITHUB_OUTPUT"
           echo "old_openhands_version=${old_openhands_version}" >> "$GITHUB_OUTPUT"
 
           if [ "${GITHUB_EVENT_NAME}" = "push" ] \
             || [ "${{ inputs.force }}" = "true" ] \
             || [ "${new_digest}" != "${old_digest}" ] \
+            || [ "${{ steps.opencode.outputs.version }}" != "${old_opencode_version}" ] \
             || [ "${{ steps.openhands.outputs.version }}" != "${old_openhands_version}" ]; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Get OpenCode version
+      - name: Verify OpenCode version
         id: version
         if: steps.changed.outputs.changed == 'true'
         shell: bash
         run: |
           set -euo pipefail
-          raw="$(docker run --rm --entrypoint opencode "${BASE_IMAGE}" --version 2>/dev/null || true)"
-          version="$(echo "${raw}" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9.+-]*' | head -n1)"
-          if [ -z "${version}" ]; then
-            echo "::warning::Could not determine OpenCode version"
-            version="unknown"
+          expected="${{ steps.opencode.outputs.version }}"
+          raw="$(docker run --rm --entrypoint opencode "${BASE_IMAGE}:${expected}" --version 2>/dev/null || true)"
+          version="$(echo "${raw}" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9.+-]*' | head -n1 || true)"
+          if [ "${version}" != "${expected}" ]; then
+            echo "ghcr.io/anomalyco/opencode:${expected} reports '${version:-unknown}', not '${expected}'." >&2
+            exit 1
           fi
           echo "version=${version}" >> "$GITHUB_OUTPUT"
 
       - name: Skip when unchanged
         if: steps.changed.outputs.changed == 'false'
-        run: echo "OpenCode and OpenHands versions are unchanged; skipping rebuild."
+        run: echo "OpenCode v${{ steps.opencode.outputs.version }} and OpenHands v${{ steps.openhands.outputs.version }} are already in the published image; skipping rebuild."
 
   build:
     name: Build ${{ matrix.arch }}
@@ -141,6 +198,7 @@ jobs:
           push: true
           platforms: ${{ matrix.platform }}
           build-args: |
+            OPENCODE_VERSION=${{ needs.plan.outputs.opencode_version }}
             OPENHANDS_AGENT_CANVAS_VERSION=${{ needs.plan.outputs.openhands_version }}
           # Per-architecture tag; the publish job merges these into :latest.
           tags: |

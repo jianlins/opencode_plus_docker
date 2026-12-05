@@ -1,4 +1,10 @@
-FROM ghcr.io/anomalyco/opencode
+# OpenCode stopped publishing the `latest` tag when it moved to v2, so the base
+# image is selected by release version. The workflow overrides this with the
+# newest stable release; the default is just a known-good fallback for local
+# builds.
+ARG OPENCODE_VERSION=2.4.5
+
+FROM ghcr.io/anomalyco/opencode:${OPENCODE_VERSION}
 
 USER root
 
@@ -20,6 +26,9 @@ RUN apk update \
         nodejs \
         npm \
         openssl-dev \
+        # The v2 base image bundles ripgrep inside the OpenCode binary instead
+        # of installing it, so install it here to keep `rg` on the PATH.
+        ripgrep \
         supervisor \
         zsh \
     && curl -LsSf https://astral.sh/uv/install.sh | sh \
