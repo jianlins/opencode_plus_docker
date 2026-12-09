@@ -18,8 +18,11 @@ RUN apk update \
         clang \
         compiler-rt \
         curl \
+        docker-cli \
+        docker-cli-compose \
         gcc \
         git \
+        github-cli \
         libffi-dev \
         make \
         musl-dev \
@@ -32,7 +35,6 @@ RUN apk update \
         supervisor \
         zsh \
     && curl -LsSf https://astral.sh/uv/install.sh | sh \
-    # 后面保持不变
     && export PATH="/root/.local/bin:$PATH" \
     && uv python install 3.14 \
     && npm install --global "@openhands/agent-canvas@${OPENHANDS_AGENT_CANVAS_VERSION}" \
@@ -42,6 +44,7 @@ RUN apk update \
     && rm -rf /root/.cache/uv /root/.cache/pip /tmp/* \
     && apk cache clean \
     && rm -rf /var/cache/apk/*
+
 
 ENV PATH="/root/.local/bin:${PATH}"
 ENV UV_LINK_MODE=copy
